@@ -11,7 +11,8 @@
  *   RES  -> PA2
  *   DC   -> PA3
  *   CS   -> PA4
- *   BL   -> 3.3V（常亮）；接 PA1 可以由程序控制
+ *   BL   -> 见下面说明。有些模块 BLK 是背光正极（接 3.3V 亮），
+ *           有些是负极（BLK 要接 GND 才亮，接 3.3V 反而全黑）
  *
  * 上电后应该看到：红 → 绿 → 蓝 → 三色横条，循环。
  */
@@ -52,6 +53,9 @@
 /* ---------------------------------------------------------------- 寄存器 */
 
 #define RCC_APB2ENR (*(volatile uint32_t *)0x40021018)
+#define RCC_CR      (*(volatile uint32_t *)0x40021000)
+#define RCC_CFGR    (*(volatile uint32_t *)0x40021004)
+#define FLASH_ACR   (*(volatile uint32_t *)0x40022000)
 
 #define GPIOA_CRL   (*(volatile uint32_t *)0x40010800)
 #define GPIOA_CRH   (*(volatile uint32_t *)0x40010804)
@@ -62,6 +66,10 @@
 #define GPIOB_CRH   (*(volatile uint32_t *)0x40010C04)
 #define GPIOB_ODR   (*(volatile uint32_t *)0x40010C0C)
 #define GPIOB_BSRR  (*(volatile uint32_t *)0x40010C10)
+
+#define GPIOC_CRL   (*(volatile uint32_t *)0x40011000)
+#define GPIOC_CRH   (*(volatile uint32_t *)0x40011004)
+#define GPIOC_BSRR  (*(volatile uint32_t *)0x40011010)
 
 #define SPI1_CR1    (*(volatile uint32_t *)0x40013000)
 #define SPI1_SR     (*(volatile uint32_t *)0x40013008)
@@ -77,17 +85,36 @@ static void delay_loop(volatile uint32_t n)
     while (n--) __asm__("nop");
 }
 
-static void delay_ms(uint32_t ms)
+/* 上电默认是内部 HSI 8MHz。用 HSI/2 × 16 = 64MHz 跑起来，
+ * 不然 SPI 只有 2MHz、delay 也不准。（内置启动文件不调 SystemInit） */
+static void clock_init(void)
 {
-    while (ms--) delay_loop(7000);   /* 72MHz 下大约 1ms，只用于上电时序 */
+    FLASH_ACR = (1u << 4) | 0x2;        /* 预取 + 2 等待周期（>48MHz 必须） */
+
+    RCC_CFGR &= ~(0xFu << 18);
+    RCC_CFGR |= (0xEu << 18);           /* PLLMUL = ×16 */
+    RCC_CFGR &= ~(1u << 16);            /* PLLSRC = HSI/2 = 4MHz */
+    RCC_CR |= (1u << 24);               /* PLLON */
+    while (!(RCC_CR & (1u << 25))) { }  /* 等 PLL 锁定 */
+
+    RCC_CFGR = (RCC_CFGR & ~0x3u) | 0x2u;         /* SW = PLL */
+    while (((RCC_CFGR >> 2) & 0x3u) != 0x2u) { }  /* 等切换完成 */
+
+    RCC_CFGR |= (1u << 10);             /* APB1 = /2（上限 36MHz） */
 }
 
-/* 低 8 脚在 CRL，高 8 脚在 CRH；port: 0=PA 1=PB */
+static void delay_ms(uint32_t ms)
+{
+    while (ms--) delay_loop(7000);      /* 64MHz 下大约 1ms */
+}
+
+/* 低 8 脚在 CRL，高 8 脚在 CRH；port: 0=PA 1=PB 2=PC */
 static void gpio_mode(int port, int pin, uint32_t cfg)
 {
     volatile uint32_t *cr;
-    if (port == 0) cr = (pin < 8) ? &GPIOA_CRL : &GPIOA_CRH;
-    else           cr = (pin < 8) ? &GPIOB_CRL : &GPIOB_CRH;
+    if (port == 0)      cr = (pin < 8) ? &GPIOA_CRL : &GPIOA_CRH;
+    else if (port == 1) cr = (pin < 8) ? &GPIOB_CRL : &GPIOB_CRH;
+    else                cr = (pin < 8) ? &GPIOC_CRL : &GPIOC_CRH;
 
     uint32_t v = *cr;
     int shift = (pin & 7) * 4;
@@ -98,14 +125,16 @@ static void gpio_mode(int port, int pin, uint32_t cfg)
 
 static void pin_high(int port, int pin)
 {
-    if (port == 0) GPIOA_BSRR = (1u << pin);
-    else           GPIOB_BSRR = (1u << pin);
+    if (port == 0)      GPIOA_BSRR = (1u << pin);
+    else if (port == 1) GPIOB_BSRR = (1u << pin);
+    else                GPIOC_BSRR = (1u << pin);
 }
 
 static void pin_low(int port, int pin)
 {
-    if (port == 0) GPIOA_BSRR = (1u << (pin + 16));
-    else           GPIOB_BSRR = (1u << (pin + 16));
+    if (port == 0)      GPIOA_BSRR = (1u << (pin + 16));
+    else if (port == 1) GPIOB_BSRR = (1u << (pin + 16));
+    else                GPIOC_BSRR = (1u << (pin + 16));
 }
 
 #define CS_L()   pin_low(CS_PORT, CS_PIN)
@@ -304,8 +333,27 @@ static void fill_rect(uint16_t x, uint16_t y, uint16_t w, uint16_t h, uint16_t c
 
 #define RGB565(r, g, b) ((uint16_t)((((r) & 0xF8) << 8) | (((g) & 0xFC) << 3) | ((b) >> 3)))
 
+/* PC13 上那颗板载 LED，低电平亮 */
+static void led_blink(int n)
+{
+    while (n--) {
+        GPIOC_BSRR = (1u << (13 + 16));
+        delay_ms(120);
+        GPIOC_BSRR = (1u << 13);
+        delay_ms(120);
+    }
+}
+
 int main(void)
 {
+    clock_init();
+
+    /* 板载 LED（PC13，低电平亮）当心跳：明显闪就说明程序在跑，
+     * 卡住不闪就是别的问题。 */
+    RCC_APB2ENR |= (1u << 2) | (1u << 4);     /* GPIOA + GPIOC */
+    gpio_mode(2, 13, 0x3);
+    GPIOC_BSRR = (1u << 13);                  /* 先灭 */
+
     spi_init();
 
 #if BL_ON_PIN
@@ -315,11 +363,16 @@ int main(void)
     lcd_init();
 
     for (;;) {
-        fill(RGB565(255, 0, 0));   delay_ms(800);
-        fill(RGB565(0, 255, 0));   delay_ms(800);
-        fill(RGB565(0, 0, 255));   delay_ms(800);
+        led_blink(2);                          /* 红之前闪两下 */
+        fill(RGB565(255, 0, 0));   delay_ms(700);
 
-        /* 三色横条 + 顶上一块白，用来看坐标有没有偏 */
+        led_blink(2);                          /* 绿之前闪两下 */
+        fill(RGB565(0, 255, 0));   delay_ms(700);
+
+        led_blink(2);                          /* 蓝之前闪两下 */
+        fill(RGB565(0, 0, 255));   delay_ms(700);
+
+        led_blink(3);                          /* 三色横条之前闪三下 */
         fill_rect(0,   0,   W, 20,  RGB565(255, 255, 255));
         fill_rect(0,   20,  W, 60,  RGB565(255, 0,   0));
         fill_rect(0,   80,  W, 60,  RGB565(0,   255, 0));

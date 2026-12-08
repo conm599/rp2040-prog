@@ -38,33 +38,26 @@
 #define BL_PORT      0
 #define BL_PIN       1
 
-/* 屏幕方向：1 = 横屏（160x80，顺时针转 90°），0 = 竖屏（80x160）
- *
- * 原理：MADCTL 里的 MV 位（bit5）把行列地址对调，横屏就是打开它；
- * 同时可视窗口的范围也跟着对调——竖屏时列偏移 25 行偏移 2，
- * 横屏就变成列偏移 2、行偏移 25，宽高也换成 160x80。
- * 画面上下颠倒的话，把 MV 位换个搭法：0xE8 <-> 0xA8 <-> 0x68 三个里挑一个。 */
-#define ROTATE90     1
+/* 面板固定按竖屏 80x160 驱动——这套窗口寻址是实测可靠的。
+ * 横屏不靠 MADCTL 的 MV 位（那个在这屏上会写成斜线），
+ * 而是在画字时把坐标转置再加 180° 翻转。 */
+#define X_OFF       25
+#define Y_OFF        2
+#define W           80
+#define H          160
+#define MADCTL_VAL  0xC8
 
-#if ROTATE90
-#  define X_OFF       2
-#  define Y_OFF      25
-#  define W         160
-#  define H          80
-#  define MADCTL_VAL 0xE8
-#else
-#  define X_OFF      25
-#  define Y_OFF       2
-#  define W          80
-#  define H         160
-#  define MADCTL_VAL 0xC8
-#endif
+#define LAND_W     160        /* 逻辑画面：160x80 横屏 */
+#define LAND_H      80
 
-/* 控制器显存是 132x162，可视区只是中间一块。整片刷的时候直接写满显存，
- * 这样可视区边上一行/一列不会残留上电随机数据（就是那条彩色噪点）。
- * 窗口按 VRAM_W/VRAM_H 刷，不叠加偏移。 */
-#define VRAM_W 132
-#define VRAM_H 162
+#define FLIP180      1        /* 1 = 画面整体再转 180° */
+#define SCALE        4        /* 字模放大倍数：16 -> 64 像素高 */
+#define GLYPH      (16 * SCALE)
+
+/* 显存 132x162。打开 MV 之后行列地址是对调的，整片刷的时候
+ * 列范围要写成 0..161、行范围 0..131，否则窗口比实际大，写进去会绕回 */
+#define VRAM_X 132
+#define VRAM_Y 162
 
 /* ---------------------------------------------------------------- 寄存器 */
 
@@ -335,10 +328,10 @@ static void fill_ram(uint16_t color)
 {
     uint8_t hi = color >> 8, lo = color & 0xFF;
 
-    set_window_raw(0, 0, VRAM_W - 1, VRAM_H - 1);
+    set_window_raw(0, 0, VRAM_X - 1, VRAM_Y - 1);
     DC_DAT();
     CS_L();
-    for (uint32_t i = 0; i < (uint32_t)VRAM_W * VRAM_H; i++) {
+    for (uint32_t i = 0; i < (uint32_t)VRAM_X * VRAM_Y; i++) {
         spi_tx(hi);
         spi_tx(lo);
     }
@@ -368,8 +361,7 @@ static void fill_rect(uint16_t x, uint16_t y, uint16_t w, uint16_t h, uint16_t c
  * 想换字：用 PCtoLCD2002 或 Image2LCD 按「阴码、逐行式、16x16」导出，
  * 粘贴到下面数组里，再把 CHARS / NCH 改掉即可。 */
 #define NCH      8
-#define CHAR_W  16
-#define STRIP_W (NCH * CHAR_W + 16)      /* 末尾留一个字的空隙，滚起来不粘连 */
+#define STRIP_W (NCH * GLYPH + GLYPH)    /* 末尾留一个字的空隙，滚起来不粘连 */
 
 static const uint8_t zh_font[NCH][32] = {
     { 0x00,0x00, 0x00,0x60, 0x00,0x60, 0x3C,0x70, 0x2C,0xD8, 0x2C,0x8C, 0x2D,0x8E, 0x2F,0xFA,
@@ -391,29 +383,50 @@ static const uint8_t zh_font[NCH][32] = {
 };
 
 /* 每个字一个颜色，看起来热闹点 */
+/* 白底，字用深色，小屏上反差够 */
+#define BG  0xFFFF
 static const uint16_t char_color[NCH] = {
-    0xFFFF, 0xF800, 0x07E0, 0xFFE0, 0x07FF, 0xF81F, 0xFD20, 0xFFFF
+    0x0000, 0xF800, 0x0010, 0x0400, 0x8010, 0xFC00, 0x0000, 0xF800
 };
 
 /* ---------------------------------------------------------------- 滚动 */
 
-#define TEXT_Y  ((H - 16) / 2)      /* 16px 高的字垂直居中 */
+/* 逻辑画面 160x80（横），物理面板竖屏 80x160。
+ * 不带 180° 时：物理列 px = LAND_H-1-ly，物理行 py = lx。
+ * 带 180° 时整个画面再翻一次，变成 px = ly，py = LAND_W-1-lx。
+ * 文字带高 GLYPH（64），垂直居中后占物理列 TY..TY+63，
+ * 两侧各留 8 列不画，就是那两条白边。 */
+#define TY    ((LAND_H - GLYPH) / 2)
+#define BX0    TY
+#define BX1   (TY + GLYPH - 1)
 
 static void draw_strip(uint16_t off)
 {
-    set_window(0, TEXT_Y, W - 1, TEXT_Y + 15);
+    set_window(BX0, 0, BX1, H - 1);
     DC_DAT();
     CS_L();
 
-    for (int y = 0; y < 16; y++) {
-        for (int x = 0; x < W; x++) {
-            uint16_t vx = (uint16_t)((x + off) % STRIP_W);
-            uint16_t color = 0x0000;                       /* 黑底 */
+    for (int py = 0; py < H; py++) {
+#if FLIP180
+        int lx = (int)(H - 1 - py) + (int)off;
+#else
+        int lx = py + (int)off;
+#endif
+        lx %= STRIP_W;
 
-            if (vx < NCH * CHAR_W) {
-                int ci  = vx >> 4;
-                int bit = vx & 15;
-                uint16_t rowbits = ((uint16_t)zh_font[ci][y * 2] << 8) | zh_font[ci][y * 2 + 1];
+        for (int px = BX0; px <= BX1; px++) {
+#if FLIP180
+            int ly = px;                    /* 180° 后：物理列直接等于逻辑行 */
+#else
+            int ly = LAND_H - 1 - px;
+#endif
+            int row = (ly - TY) / SCALE;
+            uint16_t color = BG;
+
+            if (lx < NCH * GLYPH && row >= 0 && row < 16) {
+                int ci  = lx / GLYPH;
+                int bit = (lx % GLYPH) / SCALE;
+                uint16_t rowbits = ((uint16_t)zh_font[ci][row * 2] << 8) | zh_font[ci][row * 2 + 1];
                 if (rowbits & (0x8000u >> bit))
                     color = char_color[ci];
             }
@@ -458,14 +471,17 @@ int main(void)
 
     lcd_init();
 
-    for (;;) {
-        fill_ram(0x0000);                       /* 整片显存刷黑，当底色 */
-        led_blink(1);
-        delay_ms(300);
+    /* 底色只在开机刷一次。放进循环里的话，每滚完一轮都会整屏黑一下，
+     * 就是那种「最后一个字要接上时闪一下」。 */
+    fill_ram(BG);
+    led_blink(1);
+    delay_ms(200);
 
-        for (uint16_t off = 0; off < STRIP_W; off++) {
+    for (;;) {
+        /* off 到 STRIP_W 正好等于滚过一整圈，取模后无缝接上，中间不刷底色 */
+        for (uint16_t off = 0; off < STRIP_W; off += 2) {
             draw_strip(off);
-            delay_ms(35);                       /* 约 30 帧/秒，再慢就是逐字跳 */
+            delay_ms(20);                       /* 一帧约 10ms 送数据 + 20ms 停顿 */
         }
     }
 }

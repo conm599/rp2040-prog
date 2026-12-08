@@ -41,14 +41,21 @@
 /* 80x160 的 ST7735S 屏，显存是 132x162，画面要偏移到中间那块。
  * 颜色不对/画面偏一条边，大概率就是这两个值，常见组合：
  *   26,1（绿标签最常见）/ 24,0 / 26,0 / 0,0 */
-#define X_OFF       26
-#define Y_OFF        1
+/* X_OFF 加一分画面右移，减一分左移；Y_OFF 加一分明下移，减一分上移 */
+#define X_OFF       25
+#define Y_OFF        2
 
 /* 红蓝反了就把 MADCTL 里的 RGB 位翻一下：0xC8 <-> 0xC0 */
 #define MADCTL_VAL  0xC8
 
 #define W  80
 #define H 160
+
+/* 控制器显存是 132x162，可视区只是中间一块。整片刷的时候直接写满显存，
+ * 这样可视区边上一行/一列不会残留上电随机数据（就是那条彩色噪点）。
+ * 窗口按 VRAM_W/VRAM_H 刷，不叠加偏移。 */
+#define VRAM_W 132
+#define VRAM_H 162
 
 /* ---------------------------------------------------------------- 寄存器 */
 
@@ -162,8 +169,10 @@ static void spi_init(void)
 
     RCC_APB2ENR |= (1u << 2) | (1u << 12);   /* GPIOA + SPI1 */
 
-    /* 主机 / 8bit / mode0 / fPCLK2 分频 4 = 18MHz / 软件 NSS */
-    SPI1_CR1 = (1u << 9) | (1u << 8) | (1u << 2) | (1u << 6) | (1u << 3);
+    /* 主机 / 8bit / mode0 / fPCLK2 分频 16 = 4MHz / 软件 NSS
+     * 用杜邦线飞线别上 16MHz，容易丢字节，表现为局部花屏。
+     * 接得短、焊得牢再改成 (1u<<3)（/4 = 16MHz）*/
+    SPI1_CR1 = (1u << 9) | (1u << 8) | (1u << 2) | (1u << 6) | (3u << 3);
 }
 
 static inline void spi_tx(uint8_t b)
@@ -284,7 +293,8 @@ static void lcd_init(void)
     wr_cmd_data(0xC4, pwctr5, 2);
     wr_cmd(0xC5); wr_data(0x0E);        /* VMCTR1 */
 
-    wr_cmd(0x20);                       /* INVOFF；IPS 屏发色发灰就换成 0x21 */
+    /* 红色 0xF800 反相后是 0x07FF（青）。显示青色就说明这里要 INVON */
+    wr_cmd(0x21);                       /* INVON */
     wr_cmd(0x36); wr_data(MADCTL_VAL);  /* MADCTL */
     wr_cmd(0x3A); wr_data(0x05);        /* COLMOD: 16bit RGB565 */
 
@@ -299,14 +309,28 @@ static void lcd_init(void)
 
 /* ---------------------------------------------------------------- 画图 */
 
-static void fill(uint16_t color)
+/* 不叠加偏移的窗口设置，坐标就是显存绝对坐标 */
+static void set_window_raw(uint16_t x0, uint16_t y0, uint16_t x1, uint16_t y1)
+{
+    uint8_t b[4];
+
+    b[0] = x0 >> 8; b[1] = x0 & 0xFF; b[2] = x1 >> 8; b[3] = x1 & 0xFF;
+    wr_cmd_data(0x2A, b, 4);
+    b[0] = y0 >> 8; b[1] = y0 & 0xFF; b[2] = y1 >> 8; b[3] = y1 & 0xFF;
+    wr_cmd_data(0x2B, b, 4);
+    wr_cmd(0x2C);
+}
+
+/* 刷满整块显存（132x162）。可视区之外的那些行/列也一并写掉，
+ * 屏边就不会留一条上电乱码。 */
+static void fill_ram(uint16_t color)
 {
     uint8_t hi = color >> 8, lo = color & 0xFF;
 
-    set_window(0, 0, W - 1, H - 1);
+    set_window_raw(0, 0, VRAM_W - 1, VRAM_H - 1);
     DC_DAT();
     CS_L();
-    for (uint32_t i = 0; i < (uint32_t)W * H; i++) {
+    for (uint32_t i = 0; i < (uint32_t)VRAM_W * VRAM_H; i++) {
         spi_tx(hi);
         spi_tx(lo);
     }
@@ -364,15 +388,16 @@ int main(void)
 
     for (;;) {
         led_blink(2);                          /* 红之前闪两下 */
-        fill(RGB565(255, 0, 0));   delay_ms(700);
+        fill_ram(RGB565(255, 0, 0));   delay_ms(700);
 
         led_blink(2);                          /* 绿之前闪两下 */
-        fill(RGB565(0, 255, 0));   delay_ms(700);
+        fill_ram(RGB565(0, 255, 0));   delay_ms(700);
 
         led_blink(2);                          /* 蓝之前闪两下 */
-        fill(RGB565(0, 0, 255));   delay_ms(700);
+        fill_ram(RGB565(0, 0, 255));   delay_ms(700);
 
         led_blink(3);                          /* 三色横条之前闪三下 */
+        fill_ram(RGB565(255, 0, 0));           /* 先把整片显存刷成红，边角不残留 */
         fill_rect(0,   0,   W, 20,  RGB565(255, 255, 255));
         fill_rect(0,   20,  W, 60,  RGB565(255, 0,   0));
         fill_rect(0,   80,  W, 60,  RGB565(0,   255, 0));

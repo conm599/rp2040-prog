@@ -393,39 +393,41 @@ static const uint16_t char_color[NCH] = {
 
 /* 逻辑画面 160x80（横），物理面板竖屏 80x160。
  * 不带 180° 时：物理列 px = LAND_H-1-ly，物理行 py = lx。
- * 带 180° 时整个画面再翻一次，变成 px = ly，py = LAND_W-1-lx。
- * 文字带高 GLYPH（64），垂直居中后占物理列 TY..TY+63，
- * 两侧各留 8 列不画，就是那两条白边。 */
-#define TY    ((LAND_H - GLYPH) / 2)
-#define BX0    TY
-#define BX1   (TY + GLYPH - 1)
+ * 带 180° 时整个画面再翻一次：px = ly，py = LAND_W-1-lx。
+ *
+ * 这里每帧重画整个可视区（80x160），字带之外一律刷白底。
+ * 只画字带那一窄条的话，边界上会留一列没被刷到，看着像一条青色扫描杠。 */
+#define TY ((LAND_H - GLYPH) / 2)
 
 static void draw_strip(uint16_t off)
 {
-    set_window(BX0, 0, BX1, H - 1);
+    set_window(0, 0, W - 1, H - 1);
     DC_DAT();
     CS_L();
 
     for (int py = 0; py < H; py++) {
 #if FLIP180
-        int lx = (int)(H - 1 - py) + (int)off;
+        int lx = (int)(H - 1 - py) - (int)off;     /* 从右往左送 = 视觉上从左往右滚 */
 #else
         int lx = py + (int)off;
 #endif
         lx %= STRIP_W;
+        if (lx < 0) lx += STRIP_W;
 
-        for (int px = BX0; px <= BX1; px++) {
+        for (int px = 0; px < W; px++) {
 #if FLIP180
-            int ly = px;                    /* 180° 后：物理列直接等于逻辑行 */
+            int ly = px;
 #else
             int ly = LAND_H - 1 - px;
 #endif
-            int row = (ly - TY) / SCALE;
             uint16_t color = BG;
 
-            if (lx < NCH * GLYPH && row >= 0 && row < 16) {
-                int ci  = lx / GLYPH;
+            if (ly >= TY && ly < TY + GLYPH && lx < NCH * GLYPH) {
+                /* 采样方向反转后，字序也跟着倒过来了，这里再倒回去，
+                 * 保证先出来的是第一个字（哈）而不是最后一个 */
+                int ci  = NCH - 1 - (lx / GLYPH);
                 int bit = (lx % GLYPH) / SCALE;
+                int row = (ly - TY) / SCALE;
                 uint16_t rowbits = ((uint16_t)zh_font[ci][row * 2] << 8) | zh_font[ci][row * 2 + 1];
                 if (rowbits & (0x8000u >> bit))
                     color = char_color[ci];

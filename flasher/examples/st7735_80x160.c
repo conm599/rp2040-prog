@@ -169,10 +169,9 @@ static void spi_init(void)
 
     RCC_APB2ENR |= (1u << 2) | (1u << 12);   /* GPIOA + SPI1 */
 
-    /* 主机 / 8bit / mode0 / fPCLK2 分频 16 = 4MHz / 软件 NSS
-     * 用杜邦线飞线别上 16MHz，容易丢字节，表现为局部花屏。
-     * 接得短、焊得牢再改成 (1u<<3)（/4 = 16MHz）*/
-    SPI1_CR1 = (1u << 9) | (1u << 8) | (1u << 2) | (1u << 6) | (3u << 3);
+    /* 主机 / 8bit / mode0 / fPCLK2 分频 4 = 16MHz / 软件 NSS
+     * 线短、焊得牢才能上 16MHz；杜邦线太长出现局部花屏就改回 (3u<<3)（/8 = 8MHz）*/
+    SPI1_CR1 = (1u << 9) | (1u << 8) | (1u << 2) | (1u << 6) | (1u << 3);
 }
 
 static inline void spi_tx(uint8_t b)

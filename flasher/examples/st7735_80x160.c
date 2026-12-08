@@ -401,7 +401,7 @@ static void compose(uint16_t off)
         row_color[py] = BG;
         if (lx >= NCH * GLYPH) continue;          /* 字间空隙 */
 
-        int ci = NCH - 1 - (lx / GLYPH);          /* 倒回去，保证先出第一个字 */
+        int ci = lx / GLYPH;                      /* 正向取字：哈 → 吧 */
         row_color[py] = char_color[ci];
         int cx = lx % GLYPH;
         const uint8_t *g = font64[ci];

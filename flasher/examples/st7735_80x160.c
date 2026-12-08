@@ -51,8 +51,8 @@
 #define LAND_H      80
 
 #define FLIP180      1        /* 1 = 画面整体再转 180° */
-#define SCALE        4        /* 字模放大倍数：16 -> 64 像素高 */
-#define GLYPH      (16 * SCALE)
+#define GLYPH       64        /* 字模直接就是 64x64，不再放大，笔画是锐的 */
+#define LCD_INVERT   0        /* 1 = 发 INVON(0x21)，0 = 发 INVOFF(0x20) */
 
 /* 显存 132x162。打开 MV 之后行列地址是对调的，整片刷的时候
  * 列范围要写成 0..161、行范围 0..131，否则窗口比实际大，写进去会绕回 */
@@ -295,7 +295,11 @@ static void lcd_init(void)
     wr_cmd(0xC5); wr_data(0x0E);        /* VMCTR1 */
 
     /* 红色 0xF800 反相后是 0x07FF（青）。显示青色就说明这里要 INVON */
-    wr_cmd(0x21);                       /* INVON */
+#if LCD_INVERT
+    wr_cmd(0x21);                       /* INVON：面板整体反相 */
+#else
+    wr_cmd(0x20);                       /* INVOFF：发什么显什么 */
+#endif
     wr_cmd(0x36); wr_data(MADCTL_VAL);  /* MADCTL */
     wr_cmd(0x3A); wr_data(0x05);        /* COLMOD: 16bit RGB565 */
 
@@ -357,83 +361,62 @@ static void fill_rect(uint16_t x, uint16_t y, uint16_t w, uint16_t h, uint16_t c
 
 /* ---------------------------------------------------------------- 字模 */
 
-/* 16x16 汉字点阵，每个字 32 字节：16 行 × 2 字节，高位在左。
- * 想换字：用 PCtoLCD2002 或 Image2LCD 按「阴码、逐行式、16x16」导出，
- * 粘贴到下面数组里，再把 CHARS / NCH 改掉即可。 */
-#define NCH      8
-#define STRIP_W (NCH * GLYPH + GLYPH)    /* 末尾留一个字的空隙，滚起来不粘连 */
+#include "st7735_font64.h"      /* font64[N][512]，64x64，一字节 8 个像素 */
 
-static const uint8_t zh_font[NCH][32] = {
-    { 0x00,0x00, 0x00,0x60, 0x00,0x60, 0x3C,0x70, 0x2C,0xD8, 0x2C,0x8C, 0x2D,0x8E, 0x2F,0xFA,
-      0x2C,0x00, 0x2C,0xFC, 0x3C,0xFC, 0x2C,0x8C, 0x20,0x8C, 0x20,0xFC, 0x00,0x8C, 0x00,0x80 },  /* 哈 */
-    { 0x00,0x00, 0x00,0x00, 0x0C,0x00, 0x1E,0x00, 0x33,0x00, 0x13,0x00, 0x02,0x00, 0x06,0x00,
-      0x04,0x00, 0x0C,0x00, 0x08,0x00, 0x00,0x00, 0x0C,0x00, 0x0C,0x00, 0x00,0x00, 0x00,0x00 },  /* ？ */
-    { 0x00,0x00, 0x08,0x80, 0x19,0x80, 0x11,0xFC, 0x33,0xFE, 0x32,0x04, 0x76,0x64, 0x50,0x60,
-      0x11,0x68, 0x11,0x6C, 0x13,0x64, 0x16,0x66, 0x14,0x62, 0x10,0x60, 0x10,0xE0, 0x10,0x80 },  /* 你 */
-    { 0x00,0x00, 0x1F,0xF8, 0x18,0x18, 0x1F,0xF8, 0x18,0x18, 0x1F,0xF8, 0x00,0x00, 0x7F,0xFE,
-      0x01,0x80, 0x09,0x80, 0x19,0xFC, 0x1D,0x80, 0x37,0x80, 0x61,0xFE, 0x00,0x00, 0x00,0x00 },  /* 是 */
-    { 0x00,0x00, 0x00,0x00, 0x0C,0x00, 0x1E,0x00, 0x33,0x00, 0x13,0x00, 0x02,0x00, 0x06,0x00,
-      0x04,0x00, 0x0C,0x00, 0x08,0x00, 0x00,0x00, 0x0C,0x00, 0x0C,0x00, 0x00,0x00, 0x00,0x00 },  /* ？ */
-    { 0x00,0x00, 0x08,0x60, 0x08,0x60, 0x7E,0x60, 0x7E,0x60, 0x08,0x60, 0x0A,0x60, 0x0E,0x60,
-      0x78,0x60, 0x68,0x60, 0x08,0x60, 0x08,0x62, 0x08,0x62, 0x38,0x7E, 0x00,0x00, 0x00,0x00 },  /* 扎 */
-    { 0x00,0x00, 0x00,0x60, 0x01,0xFC, 0x7B,0xFC, 0x49,0x24, 0x49,0xFC, 0x49,0x64, 0x49,0x64,
-      0x4B,0xFC, 0x68,0xD8, 0x78,0xD0, 0x4B,0xFE, 0x43,0xFE, 0x00,0x10, 0x00,0x10, 0x00,0x10 }, /* 啤 */
-    { 0x00,0x00, 0x01,0xFC, 0x79,0x24, 0x69,0x24, 0x69,0x24, 0x69,0x24, 0x69,0x24, 0x69,0xFC,
-      0x69,0x04, 0x79,0x00, 0x69,0x00, 0x61,0x02, 0x01,0x02, 0x01,0xFE, 0x00,0x00, 0x00,0x00 }, /* 吧 */
-};
+#define NCH      FONT64_N
+#define TY       ((LAND_H - GLYPH) / 2)          /* 垂直居中，上下各留 8px */
+#define STRIP_W  (NCH * GLYPH + GLYPH)           /* 末尾留一个字空隙 */
 
-/* 每个字一个颜色，看起来热闹点 */
-/* 白底，字用深色，小屏上反差够 */
-#define BG  0xFFFF
-static const uint16_t char_color[NCH] = {
-    0x0000, 0xF800, 0x0010, 0x0400, 0x8010, 0xFC00, 0x0000, 0xF800
-};
+#define FG  0x0000      /* 字：黑 */
+#define BG  0xFFFF      /* 底：白 */
 
-/* ---------------------------------------------------------------- 滚动 */
+/* ---------------------------------------------------------------- 绘制 */
 
-/* 逻辑画面 160x80（横），物理面板竖屏 80x160。
- * 不带 180° 时：物理列 px = LAND_H-1-ly，物理行 py = lx。
- * 带 180° 时整个画面再翻一次：px = ly，py = LAND_W-1-lx。
- *
- * 这里每帧重画整个可视区（80x160），字带之外一律刷白底。
- * 只画字带那一窄条的话，边界上会留一列没被刷到，看着像一条青色扫描杠。 */
-#define TY ((LAND_H - GLYPH) / 2)
+/* 1bpp 帧缓存：80x160 只要 1600 字节，够在 20KB RAM 里放下。
+ * 先在内存里把整帧拼好，再一次性推给屏——不再一边算一边发，
+ * 边上就不会出现那种「自己吃自己」的竖杠。 */
+#define FB_W  80
+#define FB_H 160
+static uint8_t fb[FB_H][FB_W / 8];
 
-static void draw_strip(uint16_t off)
+static void compose(uint16_t off)
+{
+    for (int py = 0; py < FB_H; py++) {
+        uint8_t *row = fb[py];
+        for (int i = 0; i < FB_W / 8; i++) row[i] = 0;
+
+        int lx = (FB_H - 1 - py) - (int)off;      /* 采样方向：从右往左 */
+        lx %= STRIP_W;
+        if (lx < 0) lx += STRIP_W;
+        if (lx >= NCH * GLYPH) continue;          /* 字间空隙 */
+
+        int ci = NCH - 1 - (lx / GLYPH);          /* 倒回去，保证先出第一个字 */
+        int cx = lx % GLYPH;
+        const uint8_t *g = font64[ci];
+
+        for (int cy = 0; cy < GLYPH; cy++) {
+            if (g[cy * 8 + (cx >> 3)] & (0x80 >> (cx & 7))) {
+                int px = TY + cy;                 /* 180° 后物理列 = 逻辑行 */
+                row[px >> 3] |= (0x80 >> (px & 7));
+            }
+        }
+    }
+}
+
+static void blast(void)
 {
     set_window(0, 0, W - 1, H - 1);
     DC_DAT();
     CS_L();
 
-    for (int py = 0; py < H; py++) {
-#if FLIP180
-        int lx = (int)(H - 1 - py) - (int)off;     /* 从右往左送 = 视觉上从左往右滚 */
-#else
-        int lx = py + (int)off;
-#endif
-        lx %= STRIP_W;
-        if (lx < 0) lx += STRIP_W;
-
-        for (int px = 0; px < W; px++) {
-#if FLIP180
-            int ly = px;
-#else
-            int ly = LAND_H - 1 - px;
-#endif
-            uint16_t color = BG;
-
-            if (ly >= TY && ly < TY + GLYPH && lx < NCH * GLYPH) {
-                /* 采样方向反转后，字序也跟着倒过来了，这里再倒回去，
-                 * 保证先出来的是第一个字（哈）而不是最后一个 */
-                int ci  = NCH - 1 - (lx / GLYPH);
-                int bit = (lx % GLYPH) / SCALE;
-                int row = (ly - TY) / SCALE;
-                uint16_t rowbits = ((uint16_t)zh_font[ci][row * 2] << 8) | zh_font[ci][row * 2 + 1];
-                if (rowbits & (0x8000u >> bit))
-                    color = char_color[ci];
+    for (int py = 0; py < FB_H; py++) {
+        for (int i = 0; i < FB_W / 8; i++) {
+            uint8_t b = fb[py][i];
+            for (int k = 7; k >= 0; k--) {
+                uint16_t c = (b & (1u << k)) ? FG : BG;
+                spi_tx(c >> 8);
+                spi_tx(c & 0xFF);
             }
-            spi_tx(color >> 8);
-            spi_tx(color & 0xFF);
         }
     }
     spi_wait_idle();
@@ -473,17 +456,15 @@ int main(void)
 
     lcd_init();
 
-    /* 底色只在开机刷一次。放进循环里的话，每滚完一轮都会整屏黑一下，
-     * 就是那种「最后一个字要接上时闪一下」。 */
+    /* 底色开机刷一次，之后每帧整屏覆盖，不靠它清屏 */
     fill_ram(BG);
     led_blink(1);
     delay_ms(200);
 
     for (;;) {
-        /* off 到 STRIP_W 正好等于滚过一整圈，取模后无缝接上，中间不刷底色 */
         for (uint16_t off = 0; off < STRIP_W; off += 2) {
-            draw_strip(off);
-            delay_ms(20);                       /* 一帧约 10ms 送数据 + 20ms 停顿 */
+            compose(off);
+            blast();
         }
     }
 }

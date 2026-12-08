@@ -38,18 +38,27 @@
 #define BL_PORT      0
 #define BL_PIN       1
 
-/* 80x160 的 ST7735S 屏，显存是 132x162，画面要偏移到中间那块。
- * 颜色不对/画面偏一条边，大概率就是这两个值，常见组合：
- *   26,1（绿标签最常见）/ 24,0 / 26,0 / 0,0 */
-/* X_OFF 加一分画面右移，减一分左移；Y_OFF 加一分明下移，减一分上移 */
-#define X_OFF       25
-#define Y_OFF        2
+/* 屏幕方向：1 = 横屏（160x80，顺时针转 90°），0 = 竖屏（80x160）
+ *
+ * 原理：MADCTL 里的 MV 位（bit5）把行列地址对调，横屏就是打开它；
+ * 同时可视窗口的范围也跟着对调——竖屏时列偏移 25 行偏移 2，
+ * 横屏就变成列偏移 2、行偏移 25，宽高也换成 160x80。
+ * 画面上下颠倒的话，把 MV 位换个搭法：0xE8 <-> 0xA8 <-> 0x68 三个里挑一个。 */
+#define ROTATE90     1
 
-/* 红蓝反了就把 MADCTL 里的 RGB 位翻一下：0xC8 <-> 0xC0 */
-#define MADCTL_VAL  0xC8
-
-#define W  80
-#define H 160
+#if ROTATE90
+#  define X_OFF       2
+#  define Y_OFF      25
+#  define W         160
+#  define H          80
+#  define MADCTL_VAL 0xE8
+#else
+#  define X_OFF      25
+#  define Y_OFF       2
+#  define W          80
+#  define H         160
+#  define MADCTL_VAL 0xC8
+#endif
 
 /* 控制器显存是 132x162，可视区只是中间一块。整片刷的时候直接写满显存，
  * 这样可视区边上一行/一列不会残留上电随机数据（就是那条彩色噪点）。
@@ -388,7 +397,7 @@ static const uint16_t char_color[NCH] = {
 
 /* ---------------------------------------------------------------- 滚动 */
 
-#define TEXT_Y  72          /* 16px 高的字垂直居中：(160-16)/2 */
+#define TEXT_Y  ((H - 16) / 2)      /* 16px 高的字垂直居中 */
 
 static void draw_strip(uint16_t off)
 {

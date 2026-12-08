@@ -1,0 +1,329 @@
+/* 0.96" 80x160 IPS 点亮程序（ST7735S，4 线 SPI）
+ *
+ * 目标：STM32F103C8T6（含兼容片）。不依赖 CMSIS / HAL，直接写寄存器，
+ *       拖进烧录器就能编译烧录。
+ *
+ * 接线（默认值，改下面的宏就能换脚）：
+ *   VCC  -> 3.3V        （不要接 5V，F103 的 IO 也吃不消）
+ *   GND  -> GND
+ *   SCL  -> PA5   SPI1_SCK
+ *   SDA  -> PA7   SPI1_MOSI
+ *   RES  -> PA2
+ *   DC   -> PA3
+ *   CS   -> PA4
+ *   BL   -> 3.3V（常亮）；接 PA1 可以由程序控制
+ *
+ * 上电后应该看到：红 → 绿 → 蓝 → 三色横条，循环。
+ */
+
+#include <stdint.h>
+
+/* ---------------------------------------------------------------- 引脚 */
+
+#define USE_HW_SPI   1        /* 1 = 用硬件 SPI1（SCK/MOSI 固定 PA5/PA7）
+                                 0 = 软件 SPI（任何脚都行，慢一些） */
+#define BL_ON_PIN    0        /* 1 = 背光接在 PA1 由程序点亮，0 = 背光直接接 3.3V */
+
+#define SCK_PORT     0        /* 0=PA, 1=PB（仅软件 SPI 时有效） */
+#define MOSI_PORT    0
+#define SCK_PIN      5
+#define MOSI_PIN     7
+#define RES_PORT     0
+#define RES_PIN      2
+#define DC_PORT      0
+#define DC_PIN       3
+#define CS_PORT      0
+#define CS_PIN       4
+#define BL_PORT      0
+#define BL_PIN       1
+
+/* 80x160 的 ST7735S 屏，显存是 132x162，画面要偏移到中间那块。
+ * 颜色不对/画面偏一条边，大概率就是这两个值，常见组合：
+ *   26,1（绿标签最常见）/ 24,0 / 26,0 / 0,0 */
+#define X_OFF       26
+#define Y_OFF        1
+
+/* 红蓝反了就把 MADCTL 里的 RGB 位翻一下：0xC8 <-> 0xC0 */
+#define MADCTL_VAL  0xC8
+
+#define W  80
+#define H 160
+
+/* ---------------------------------------------------------------- 寄存器 */
+
+#define RCC_APB2ENR (*(volatile uint32_t *)0x40021018)
+
+#define GPIOA_CRL   (*(volatile uint32_t *)0x40010800)
+#define GPIOA_CRH   (*(volatile uint32_t *)0x40010804)
+#define GPIOA_ODR   (*(volatile uint32_t *)0x4001080C)
+#define GPIOA_BSRR  (*(volatile uint32_t *)0x40010810)
+
+#define GPIOB_CRL   (*(volatile uint32_t *)0x40010C00)
+#define GPIOB_CRH   (*(volatile uint32_t *)0x40010C04)
+#define GPIOB_ODR   (*(volatile uint32_t *)0x40010C0C)
+#define GPIOB_BSRR  (*(volatile uint32_t *)0x40010C10)
+
+#define SPI1_CR1    (*(volatile uint32_t *)0x40013000)
+#define SPI1_SR     (*(volatile uint32_t *)0x40013008)
+#define SPI1_DR     (*(volatile uint32_t *)0x4001300C)
+
+#define SPI_SR_TXE  (1u << 1)
+#define SPI_SR_BSY  (1u << 7)
+
+/* ---------------------------------------------------------------- 工具 */
+
+static void delay_loop(volatile uint32_t n)
+{
+    while (n--) __asm__("nop");
+}
+
+static void delay_ms(uint32_t ms)
+{
+    while (ms--) delay_loop(7000);   /* 72MHz 下大约 1ms，只用于上电时序 */
+}
+
+/* 低 8 脚在 CRL，高 8 脚在 CRH；port: 0=PA 1=PB */
+static void gpio_mode(int port, int pin, uint32_t cfg)
+{
+    volatile uint32_t *cr;
+    if (port == 0) cr = (pin < 8) ? &GPIOA_CRL : &GPIOA_CRH;
+    else           cr = (pin < 8) ? &GPIOB_CRL : &GPIOB_CRH;
+
+    uint32_t v = *cr;
+    int shift = (pin & 7) * 4;
+    v &= ~(0xFu << shift);
+    v |= (cfg << shift);
+    *cr = v;
+}
+
+static void pin_high(int port, int pin)
+{
+    if (port == 0) GPIOA_BSRR = (1u << pin);
+    else           GPIOB_BSRR = (1u << pin);
+}
+
+static void pin_low(int port, int pin)
+{
+    if (port == 0) GPIOA_BSRR = (1u << (pin + 16));
+    else           GPIOB_BSRR = (1u << (pin + 16));
+}
+
+#define CS_L()   pin_low(CS_PORT, CS_PIN)
+#define CS_H()   pin_high(CS_PORT, CS_PIN)
+#define DC_CMD() pin_low(DC_PORT, DC_PIN)
+#define DC_DAT() pin_high(DC_PORT, DC_PIN)
+#define RES_L()  pin_low(RES_PORT, RES_PIN)
+#define RES_H()  pin_high(RES_PORT, RES_PIN)
+
+/* ---------------------------------------------------------------- SPI */
+
+#if USE_HW_SPI
+
+static void spi_init(void)
+{
+    /* PA5=SCK, PA7=MOSI 复用推挽 50MHz；其余控制脚普通推挽 */
+    gpio_mode(SCK_PORT,  SCK_PIN,  0xB);
+    gpio_mode(MOSI_PORT, MOSI_PIN, 0xB);
+    gpio_mode(RES_PORT,  RES_PIN,  0x3);
+    gpio_mode(DC_PORT,   DC_PIN,   0x3);
+    gpio_mode(CS_PORT,   CS_PIN,   0x3);
+#if BL_ON_PIN
+    gpio_mode(BL_PORT,   BL_PIN,   0x3);
+#endif
+
+    RCC_APB2ENR |= (1u << 2) | (1u << 12);   /* GPIOA + SPI1 */
+
+    /* 主机 / 8bit / mode0 / fPCLK2 分频 4 = 18MHz / 软件 NSS */
+    SPI1_CR1 = (1u << 9) | (1u << 8) | (1u << 2) | (1u << 6) | (1u << 3);
+}
+
+static inline void spi_tx(uint8_t b)
+{
+    while (!(SPI1_SR & SPI_SR_TXE)) { }
+    *(volatile uint8_t *)&SPI1_DR = b;
+}
+
+static void spi_wait_idle(void)
+{
+    while (SPI1_SR & SPI_SR_BSY) { }
+}
+
+#else   /* 软件 SPI：任意 GPIO，慢一些但接线自由 */
+
+static void spi_init(void)
+{
+    gpio_mode(SCK_PORT,  SCK_PIN,  0x3);
+    gpio_mode(MOSI_PORT, MOSI_PIN, 0x3);
+    gpio_mode(RES_PORT,  RES_PIN,  0x3);
+    gpio_mode(DC_PORT,   DC_PIN,   0x3);
+    gpio_mode(CS_PORT,   CS_PIN,   0x3);
+#if BL_ON_PIN
+    gpio_mode(BL_PORT,   BL_PIN,   0x3);
+#endif
+    RCC_APB2ENR |= (1u << 2) | (1u << 3);
+    pin_low(SCK_PORT, SCK_PIN);
+}
+
+static inline void spi_tx(uint8_t b)
+{
+    for (int i = 7; i >= 0; i--) {
+        if (b & (1u << i)) pin_high(MOSI_PORT, MOSI_PIN);
+        else               pin_low(MOSI_PORT, MOSI_PIN);
+        pin_high(SCK_PORT, SCK_PIN);
+        __asm__("nop");
+        pin_low(SCK_PORT, SCK_PIN);
+    }
+}
+
+static void spi_wait_idle(void) { }
+
+#endif
+
+/* ---------------------------------------------------------------- ST7735 */
+
+static void wr_cmd(uint8_t c)
+{
+    DC_CMD();
+    CS_L();
+    spi_tx(c);
+    spi_wait_idle();
+    CS_H();
+}
+
+static void wr_data(uint8_t d)
+{
+    DC_DAT();
+    CS_L();
+    spi_tx(d);
+    spi_wait_idle();
+    CS_H();
+}
+
+static void wr_cmd_data(uint8_t c, const uint8_t *p, uint32_t n)
+{
+    wr_cmd(c);
+    DC_DAT();
+    CS_L();
+    for (uint32_t i = 0; i < n; i++) spi_tx(p[i]);
+    spi_wait_idle();
+    CS_H();
+}
+
+static void set_window(uint16_t x0, uint16_t y0, uint16_t x1, uint16_t y1)
+{
+    uint8_t b[4];
+
+    x0 += X_OFF; x1 += X_OFF;
+    y0 += Y_OFF; y1 += Y_OFF;
+
+    b[0] = x0 >> 8; b[1] = x0 & 0xFF; b[2] = x1 >> 8; b[3] = x1 & 0xFF;
+    wr_cmd_data(0x2A, b, 4);            /* CASET */
+    b[0] = y0 >> 8; b[1] = y0 & 0xFF; b[2] = y1 >> 8; b[3] = y1 & 0xFF;
+    wr_cmd_data(0x2B, b, 4);            /* RASET */
+    wr_cmd(0x2C);                        /* RAMWR */
+}
+
+static void lcd_init(void)
+{
+    static const uint8_t frmctr[]   = { 0x01, 0x2C, 0x2D };
+    static const uint8_t frmctr3[]  = { 0x01, 0x2C, 0x2D, 0x01, 0x2C, 0x2D };
+    static const uint8_t pwctr1[]   = { 0xA2, 0x02, 0x84 };
+    static const uint8_t pwctr3[]   = { 0x0A, 0x00 };
+    static const uint8_t pwctr4[]   = { 0x8A, 0x2A };
+    static const uint8_t pwctr5[]   = { 0x8A, 0xEE };
+    static const uint8_t gmctrp1[]  = { 0x02, 0x1c, 0x07, 0x12, 0x37, 0x32, 0x29,
+                                        0x2d, 0x29, 0x25, 0x2b, 0x39, 0x00, 0x01, 0x03, 0x10 };
+    static const uint8_t gmctrn1[]  = { 0x03, 0x1d, 0x07, 0x06, 0x2e, 0x2c, 0x29,
+                                        0x2d, 0x2e, 0x2e, 0x37, 0x3f, 0x00, 0x00, 0x02, 0x10 };
+
+    RES_H(); delay_ms(5);
+    RES_L(); delay_ms(20);
+    RES_H(); delay_ms(120);
+
+    wr_cmd(0x01); delay_ms(120);        /* SWRESET */
+    wr_cmd(0x11); delay_ms(120);        /* SLPOUT */
+
+    wr_cmd_data(0xB1, frmctr, 3);       /* FRMCTR1 */
+    wr_cmd_data(0xB2, frmctr, 3);
+    wr_cmd_data(0xB3, frmctr3, 6);
+    wr_cmd(0xB4); wr_data(0x07);        /* INVCTR */
+
+    wr_cmd_data(0xC0, pwctr1, 3);       /* PWCTR1 */
+    wr_cmd(0xC1); wr_data(0xC5);        /* PWCTR2 */
+    wr_cmd_data(0xC2, pwctr3, 2);
+    wr_cmd_data(0xC3, pwctr4, 2);
+    wr_cmd_data(0xC4, pwctr5, 2);
+    wr_cmd(0xC5); wr_data(0x0E);        /* VMCTR1 */
+
+    wr_cmd(0x20);                       /* INVOFF；IPS 屏发色发灰就换成 0x21 */
+    wr_cmd(0x36); wr_data(MADCTL_VAL);  /* MADCTL */
+    wr_cmd(0x3A); wr_data(0x05);        /* COLMOD: 16bit RGB565 */
+
+    set_window(0, 0, W - 1, H - 1);
+
+    wr_cmd_data(0xE0, gmctrp1, 16);
+    wr_cmd_data(0xE1, gmctrn1, 16);
+
+    wr_cmd(0x13); delay_ms(10);         /* NORON */
+    wr_cmd(0x29); delay_ms(100);        /* DISPON */
+}
+
+/* ---------------------------------------------------------------- 画图 */
+
+static void fill(uint16_t color)
+{
+    uint8_t hi = color >> 8, lo = color & 0xFF;
+
+    set_window(0, 0, W - 1, H - 1);
+    DC_DAT();
+    CS_L();
+    for (uint32_t i = 0; i < (uint32_t)W * H; i++) {
+        spi_tx(hi);
+        spi_tx(lo);
+    }
+    spi_wait_idle();
+    CS_H();
+}
+
+static void fill_rect(uint16_t x, uint16_t y, uint16_t w, uint16_t h, uint16_t color)
+{
+    uint8_t hi = color >> 8, lo = color & 0xFF;
+
+    set_window(x, y, x + w - 1, y + h - 1);
+    DC_DAT();
+    CS_L();
+    for (uint32_t i = 0; i < (uint32_t)w * h; i++) {
+        spi_tx(hi);
+        spi_tx(lo);
+    }
+    spi_wait_idle();
+    CS_H();
+}
+
+/* ---------------------------------------------------------------- 主程序 */
+
+#define RGB565(r, g, b) ((uint16_t)((((r) & 0xF8) << 8) | (((g) & 0xFC) << 3) | ((b) >> 3)))
+
+int main(void)
+{
+    spi_init();
+
+#if BL_ON_PIN
+    pin_high(BL_PORT, BL_PIN);
+#endif
+
+    lcd_init();
+
+    for (;;) {
+        fill(RGB565(255, 0, 0));   delay_ms(800);
+        fill(RGB565(0, 255, 0));   delay_ms(800);
+        fill(RGB565(0, 0, 255));   delay_ms(800);
+
+        /* 三色横条 + 顶上一块白，用来看坐标有没有偏 */
+        fill_rect(0,   0,   W, 20,  RGB565(255, 255, 255));
+        fill_rect(0,   20,  W, 60,  RGB565(255, 0,   0));
+        fill_rect(0,   80,  W, 60,  RGB565(0,   255, 0));
+        fill_rect(0,   140, W, 20,  RGB565(0,   0,   255));
+        delay_ms(1500);
+    }
+}

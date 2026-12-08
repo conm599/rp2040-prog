@@ -367,8 +367,17 @@ static void fill_rect(uint16_t x, uint16_t y, uint16_t w, uint16_t h, uint16_t c
 #define TY       ((LAND_H - GLYPH) / 2)          /* 垂直居中，上下各留 8px */
 #define STRIP_W  (NCH * GLYPH + GLYPH)           /* 末尾留一个字空隙 */
 
-#define FG  0x0000      /* 字：黑 */
 #define BG  0xFFFF      /* 底：白 */
+/* 每个字一个颜色，白底上要够深才看得清 */
+static const uint16_t char_color[NCH] = {
+    0x0000,   /* 哈 黑 */
+    0xC000,   /* ?  深红 */
+    0x0010,   /* 你 深蓝 */
+    0x0400,   /* 是 深绿 */
+    0x8010,   /* 扎 紫 */
+    0xC300,   /* 啤 深橙 */
+    0x0000    /* 吧 黑 */
+};
 
 /* ---------------------------------------------------------------- 绘制 */
 
@@ -378,6 +387,7 @@ static void fill_rect(uint16_t x, uint16_t y, uint16_t w, uint16_t h, uint16_t c
 #define FB_W  80
 #define FB_H 160
 static uint8_t fb[FB_H][FB_W / 8];
+static uint16_t row_color[FB_H];   /* 每行用哪个颜色，整行同色，算一次就够 */
 
 static void compose(uint16_t off)
 {
@@ -385,12 +395,14 @@ static void compose(uint16_t off)
         uint8_t *row = fb[py];
         for (int i = 0; i < FB_W / 8; i++) row[i] = 0;
 
-        int lx = (FB_H - 1 - py) - (int)off;      /* 采样方向：从右往左 */
+        int lx = (FB_H - 1 - py) + (int)off;      /* 从右往左滚 */
         lx %= STRIP_W;
         if (lx < 0) lx += STRIP_W;
+        row_color[py] = BG;
         if (lx >= NCH * GLYPH) continue;          /* 字间空隙 */
 
         int ci = NCH - 1 - (lx / GLYPH);          /* 倒回去，保证先出第一个字 */
+        row_color[py] = char_color[ci];
         int cx = lx % GLYPH;
         const uint8_t *g = font64[ci];
 
@@ -413,7 +425,7 @@ static void blast(void)
         for (int i = 0; i < FB_W / 8; i++) {
             uint8_t b = fb[py][i];
             for (int k = 7; k >= 0; k--) {
-                uint16_t c = (b & (1u << k)) ? FG : BG;
+                uint16_t c = (b & (1u << k)) ? row_color[py] : BG;
                 spi_tx(c >> 8);
                 spi_tx(c & 0xFF);
             }

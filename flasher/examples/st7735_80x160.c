@@ -530,19 +530,21 @@ static void compose(uint16_t off)
 
     /* 电量条：铺满整个宽度，上下各一条，无边框、无分段缝隙。
      * 颜色是把 8 个锚点色插值出来的连续渐变，看着是一整条彩虹。
-     * 亮的长度仍然按 8 档量化：每掉 12.5% 短一截。 */
+     * 亮的长度按 8 档量化：每掉 12.5% 从右端缩一截。 */
     {
         int lit    = (g_pct * SEG_N + 99) / 100;      /* 向上取整 */
         int lit_px = lit * FB_H / SEG_N;              /* 换算成像素长度 */
 
         for (int py = 0; py < FB_H; py++) {
-            if (py >= lit_px) {                        /* 这条还没点亮 */
+            int d = FB_H - 1 - py;                     /* 距右端的距离 */
+
+            if (d >= lit_px) {                         /* 右端先灭，向左边缩 */
                 icon_row[py] = BG;
                 continue;
             }
 
-            /* 沿长度方向插值：0..159 映射到 0..(SEG_N-1)*256 */
-            int x = py * (SEG_N - 1) * 256 / (FB_H - 1);
+            /* 渐变也跟着镜像：d=0 在最右端，色点顺序一样，视觉上整条翻过来 */
+            int x = d * (SEG_N - 1) * 256 / (FB_H - 1);
             int i = x >> 8;
             if (i > SEG_N - 2) i = SEG_N - 2;
             uint16_t c = mix565(rainbow[i], rainbow[i + 1], x & 0xFF);

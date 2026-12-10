@@ -392,6 +392,7 @@ static const uint16_t char_color[NCH] = {
 #define BAT_FULL_MV   4100
 #define BAT_EMPTY_MV  3300
 #define BAT_PERIOD_MS 60000u
+#define BAT_DEMO      1      /* 1 = 演示：百分比自动走一圈，不读 ADC */
 
 #define ADC1_SR    (*(volatile uint32_t *)0x40012400)
 #define ADC1_CR2   (*(volatile uint32_t *)0x40012408)
@@ -400,9 +401,23 @@ static const uint16_t char_color[NCH] = {
 #define ADC1_SQR3  (*(volatile uint32_t *)0x40012434)
 #define ADC1_DR    (*(volatile uint32_t *)0x4001244C)
 
-static int      g_pct      = 100;       /* 电池百分比 */
-static uint16_t bar_color  = 0x0400;    /* 电量条颜色 */
+static int g_pct = 100;                 /* 电池百分比 */
 
+/* 电量条 8 段，彩虹色（白底上都压暗过，黄的太亮会看不见） */
+#define SEG_N      8
+#define SEG_W     (FB_H / SEG_N)        /* 每段 20 像素 */
+static const uint16_t rainbow[SEG_N] = {
+    0xC000,   /* 红 */
+    0xC300,   /* 橙 */
+    0x8400,   /* 暗黄 */
+    0x0400,   /* 绿 */
+    0x0410,   /* 青 */
+    0x0010,   /* 蓝 */
+    0x8010,   /* 紫 */
+    0xC018    /* 洋红 */
+};
+
+__attribute__((unused))
 static void bat_init(void)
 {
     RCC_APB2ENR |= (1u << 9);                     /* ADC1 时钟 */
@@ -445,16 +460,19 @@ static uint16_t bat_mv(void)
     return (uint16_t)((raw * 3300u * 2u) / 4095u);
 }
 
-static void bat_update(void)
+static void set_pct(int pct)
 {
-    int mv  = bat_mv();
-    int pct = (mv - BAT_EMPTY_MV) * 100 / (BAT_FULL_MV - BAT_EMPTY_MV);
-
     if (pct > 100) pct = 100;                     /* 4.1V 以上都算 100% */
     if (pct < 0)   pct = 0;
 
     g_pct = pct;
-    bar_color = (pct >= 50) ? 0x0400 : (pct >= 20 ? 0xC300 : 0xC000);
+}
+
+__attribute__((unused))
+static void bat_update(void)
+{
+    int mv = bat_mv();
+    set_pct((mv - BAT_EMPTY_MV) * 100 / (BAT_FULL_MV - BAT_EMPTY_MV));
 }
 
 /* ---------------------------------------------------------------- 绘制 */
@@ -466,6 +484,7 @@ static void bat_update(void)
 #define FB_H 160
 static uint8_t fb[FB_H][FB_W / 8];
 static uint16_t row_color[FB_H];   /* 每行用哪个颜色，整行同色，算一次就够 */
+static uint16_t icon_row[FB_H];    /* 电量条每行的颜色，按段取彩虹色 */
 
 static void compose(uint16_t off)
 {
@@ -492,11 +511,26 @@ static void compose(uint16_t off)
         }
     }
 
-    /* 电量条画在逻辑上边那条 8px 白边里（物理列 0..7，字模碰不到这里），
-     * 长度按百分比。它不参与滚动，所以在拼完字以后单独补。 */
-    int len = (g_pct * FB_H) / 100;
-    for (int sx = 0; sx < len; sx++)
-        fb[FB_H - 1 - sx][0] = 0xFF;
+    /* 电量条：上下两条边上各一条，对称。没有外框，8 段彩虹色，
+     * 每掉 12.5% 熄掉一段（从右端开始灭）。 */
+    {
+        int lit = (g_pct * SEG_N + 99) / 100;        /* 向上取整，1% 也算亮一格 */
+
+        for (int py = 0; py < FB_H; py++) {
+            int seg = py / SEG_W;
+            int on  = (seg < lit) && ((py % SEG_W) != (SEG_W - 1));   /* 段间留 1px 缝 */
+
+            icon_row[py] = on ? rainbow[seg] : BG;
+            if (!on) continue;
+
+            for (int ly = 1; ly <= 6; ly++) {        /* 8px 里留上下各 1px 白 */
+                int pt = ly;                         /* 上边：逻辑行 1..6 */
+                int pb = LAND_H - 8 + ly;            /* 下边：逻辑行 73..78 */
+                fb[py][pt >> 3] |= (0x80 >> (pt & 7));
+                fb[py][pb >> 3] |= (0x80 >> (pb & 7));
+            }
+        }
+    }
 }
 
 static void blast(void)
@@ -509,8 +543,10 @@ static void blast(void)
         for (int i = 0; i < FB_W / 8; i++) {
             uint8_t b = fb[py][i];
             for (int k = 7; k >= 0; k--) {
-                /* i == 0 的那 8 个像素只有电量条会写，用条的颜色 */
-                uint16_t c = (b & (1u << k)) ? (i == 0 ? bar_color : row_color[py]) : BG;
+                /* 字节 0（物理列 0..7）和字节 9（72..79）只有电量条会写 */
+                uint16_t c = (b & (1u << k))
+                             ? ((i == 0 || i == 9) ? icon_row[py] : row_color[py])
+                             : BG;
                 spi_tx(c >> 8);
                 spi_tx(c & 0xFF);
             }
@@ -553,15 +589,21 @@ int main(void)
 
     lcd_init();
 
+#if BAT_DEMO
+    /* 演示模式：不量电池，把百分比轮流走一遍，方便看电量条长什么样。
+     * 正式用的时候把 BAT_DEMO 改成 0。 */
+    static const uint8_t demo_steps[] = { 100, 85, 70, 55, 40, 25, 10, 0 };
+#else
     bat_init();
     bat_update();                       /* 先量一次，别让屏上先显示满格 */
+#endif
 
     /* 底色开机刷一次，之后每帧整屏覆盖，不靠它清屏 */
     fill_ram(BG);
     led_blink(1);
     delay_ms(200);
 
-    uint32_t last_bat = 0;
+    __attribute__((unused)) uint32_t last_bat = 0;
 
     for (;;) {
         for (uint16_t off = 0; off < STRIP_W; off += 2) {
@@ -569,10 +611,14 @@ int main(void)
             blast();
             delay_ms(6);
 
+#if BAT_DEMO
+            set_pct(demo_steps[(g_ms / 2500) % 8]);   /* 每 2.5 秒换一档 */
+#else
             if (g_ms - last_bat >= BAT_PERIOD_MS) {   /* 每 60 秒量一次 */
                 last_bat = g_ms;
                 bat_update();
             }
+#endif
         }
     }
 }

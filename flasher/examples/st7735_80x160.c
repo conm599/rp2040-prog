@@ -486,6 +486,23 @@ static uint8_t fb[FB_H][FB_W / 8];
 static uint16_t row_color[FB_H];   /* 每行用哪个颜色，整行同色，算一次就够 */
 static uint16_t icon_row[FB_H];    /* 电量条每行的颜色，按段取彩虹色 */
 
+/* RGB565 线性插值，f = 0..255，用来把 8 个锚点色揉成渐变 */
+static uint16_t mix565(uint16_t a, uint16_t b, int f)
+{
+    int ar = (a >> 11) & 0x1F, ag = (a >> 5) & 0x3F, ab = a & 0x1F;
+    int br = (b >> 11) & 0x1F, bg = (b >> 5) & 0x3F, bb = b & 0x1F;
+    int r  = ar + (((br - ar) * f) >> 8);
+    int g  = ag + (((bg - ag) * f) >> 8);
+    int bl = ab + (((bb - ab) * f) >> 8);
+    if (r < 0)  r = 0;
+    if (r > 31) r = 31;
+    if (g < 0)  g = 0;
+    if (g > 63) g = 63;
+    if (bl < 0)  bl = 0;
+    if (bl > 31) bl = 31;
+    return (uint16_t)((r << 11) | (g << 5) | bl);
+}
+
 static void compose(uint16_t off)
 {
     for (int py = 0; py < FB_H; py++) {
@@ -511,21 +528,30 @@ static void compose(uint16_t off)
         }
     }
 
-    /* 电量条：上下两条边上各一条，对称。没有外框，8 段彩虹色，
-     * 每掉 12.5% 熄掉一段（从右端开始灭）。 */
+    /* 电量条：铺满整个宽度，上下各一条，无边框、无分段缝隙。
+     * 颜色是把 8 个锚点色插值出来的连续渐变，看着是一整条彩虹。
+     * 亮的长度仍然按 8 档量化：每掉 12.5% 短一截。 */
     {
-        int lit = (g_pct * SEG_N + 99) / 100;        /* 向上取整，1% 也算亮一格 */
+        int lit    = (g_pct * SEG_N + 99) / 100;      /* 向上取整 */
+        int lit_px = lit * FB_H / SEG_N;              /* 换算成像素长度 */
 
         for (int py = 0; py < FB_H; py++) {
-            int seg = py / SEG_W;
-            int on  = (seg < lit) && ((py % SEG_W) != (SEG_W - 1));   /* 段间留 1px 缝 */
+            if (py >= lit_px) {                        /* 这条还没点亮 */
+                icon_row[py] = BG;
+                continue;
+            }
 
-            icon_row[py] = on ? rainbow[seg] : BG;
-            if (!on) continue;
+            /* 沿长度方向插值：0..159 映射到 0..(SEG_N-1)*256 */
+            int x = py * (SEG_N - 1) * 256 / (FB_H - 1);
+            int i = x >> 8;
+            if (i > SEG_N - 2) i = SEG_N - 2;
+            uint16_t c = mix565(rainbow[i], rainbow[i + 1], x & 0xFF);
 
-            for (int ly = 1; ly <= 6; ly++) {        /* 8px 里留上下各 1px 白 */
-                int pt = ly;                         /* 上边：逻辑行 1..6 */
-                int pb = LAND_H - 8 + ly;            /* 下边：逻辑行 73..78 */
+            icon_row[py] = c;
+
+            for (int ly = 0; ly < 8; ly++) {           /* 8px 铺满，不留白边 */
+                int pt = ly;
+                int pb = LAND_H - 8 + ly;
                 fb[py][pt >> 3] |= (0x80 >> (pt & 7));
                 fb[py][pb >> 3] |= (0x80 >> (pb & 7));
             }

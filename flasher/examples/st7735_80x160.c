@@ -413,6 +413,10 @@ static void bat_init(void)
     GPIOA_CRL &= ~0xFu;                           /* PA0 = 模拟输入 */
 
     ADC1_CR2 |= 1u;                               /* ADON */
+    /* SWSTART 必须配合 EXTSEL=111（软件触发）和 EXTTRIG=1 才有效。
+     * 默认 EXTSEL 是 000（TIM1_CC1），这时写 SWSTART 根本不启动转换，
+     * 下面等 EOC 就会死等——表现正好是「屏不刷新」。 */
+    ADC1_CR2 |= (7u << 17) | (1u << 20);
     delay_ms(2);
 
     ADC1_CR2 |= (1u << 3);                        /* RSTCAL 复位校准 */
@@ -429,7 +433,12 @@ static uint16_t bat_mv(void)
     ADC1_SQR3  = 0;                               /* 第 1 个转换 = 通道 0 (PA0) */
 
     ADC1_CR2 |= (1u << 22);                       /* SWSTART */
-    while (!(ADC1_SR & (1u << 1))) { }            /* 等 EOC */
+
+    /* 等 EOC，但必须有超时：没接电池、分压断线也不该把界面卡死 */
+    uint32_t guard = 200000;
+    while (!(ADC1_SR & (1u << 1))) {
+        if (--guard == 0) return 0;               /* 超时就当 0V，界面照跑 */
+    }
     uint32_t raw = ADC1_DR & 0xFFFu;
 
     /* 12bit / 3.3V 参考；中点电压乘 2 还原成电池电压 */

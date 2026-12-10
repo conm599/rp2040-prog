@@ -89,6 +89,7 @@
 
 /* ---------------------------------------------------------------- 工具 */
 
+__attribute__((unused))
 static void delay_loop(volatile uint32_t n)
 {
     while (n--) __asm__("nop");
@@ -112,12 +113,30 @@ static void clock_init(void)
     RCC_CFGR |= (1u << 10);             /* APB1 = /2（上限 36MHz） */
 }
 
-static volatile uint32_t g_ms;          /* 粗计时，供电池采样间隔用 */
+static volatile uint32_t g_ms;          /* 1ms 递增，由 SysTick 中断维护 */
 
+#define SYST_CSR (*(volatile uint32_t *)0xE000E010)
+#define SYST_RVR (*(volatile uint32_t *)0xE000E014)
+#define SYST_CVR (*(volatile uint32_t *)0xE000E018)
+
+void SysTick_Handler(void)              /* 覆盖 startup 里的 weak 别名 */
+{
+    g_ms++;
+}
+
+static void systick_init(void)
+{
+    SYST_RVR = 64000u - 1u;             /* 64MHz / 1000 = 1ms */
+    SYST_CVR = 0;
+    SYST_CSR = 7u;                      /* 处理器时钟 + 中断 + 使能 */
+}
+
+/* 以前用空循环凑时间，结果「毫秒」比真实的慢好几倍，
+ * 5 秒的首测实际要等二十秒。现在老老实实数 SysTick。 */
 static void delay_ms(uint32_t ms)
 {
-    g_ms += ms;
-    while (ms--) delay_loop(7000);      /* 64MHz 下大约 1ms */
+    uint32_t t0 = g_ms;
+    while ((g_ms - t0) < ms) { }
 }
 
 /* 低 8 脚在 CRL，高 8 脚在 CRH；port: 0=PA 1=PB 2=PC */
@@ -392,7 +411,13 @@ static const uint16_t char_color[NCH] = {
 #define BAT_FULL_MV   4100
 #define BAT_EMPTY_MV  3300
 #define BAT_PERIOD_MS 60000u
-#define BAT_DEMO      1      /* 1 = 演示：百分比自动走一圈，不读 ADC */
+
+/* 本机校准：万用表实测 3.90V，本板读 3.792V，偏低 2.7%。
+ * 这来自 VREF 实际值 + 两只 10k 的容差，是这块板自己的偏差，
+ * 换一块板要重新标。用万用表量一次电池，填 BAT_CAL_NUM = 实测/读数*1000。 */
+#define BAT_CAL_NUM 1029
+#define BAT_CAL_DEN 1000
+#define BAT_DEMO      0      /* 0 = 正式：PA0 实测电池；1 = 演示走一圈 */
 
 #define ADC1_SR    (*(volatile uint32_t *)0x40012400)
 #define ADC1_CR2   (*(volatile uint32_t *)0x40012408)
@@ -401,7 +426,7 @@ static const uint16_t char_color[NCH] = {
 #define ADC1_SQR3  (*(volatile uint32_t *)0x40012434)
 #define ADC1_DR    (*(volatile uint32_t *)0x4001244C)
 
-static int g_pct = 100;                 /* 电池百分比 */
+static int g_pct = -1;                  /* 电池百分比；-1 = 还没测过，不画条 */
 
 /* 电量条 8 段，彩虹色（白底上都压暗过，黄的太亮会看不见） */
 #define SEG_N      8
@@ -456,8 +481,9 @@ static uint16_t bat_mv(void)
     }
     uint32_t raw = ADC1_DR & 0xFFFu;
 
-    /* 12bit / 3.3V 参考；中点电压乘 2 还原成电池电压 */
-    return (uint16_t)((raw * 3300u * 2u) / 4095u);
+    /* 12bit / 3.3V 参考；中点电压乘 2 还原成电池电压，再乘校准系数 */
+    uint32_t mv = (raw * 3300u * 2u) / 4095u;
+    return (uint16_t)(mv * BAT_CAL_NUM / BAT_CAL_DEN);
 }
 
 static void set_pct(int pct)
@@ -531,7 +557,9 @@ static void compose(uint16_t off)
     /* 电量条：铺满整个宽度，上下各一条，无边框、无分段缝隙。
      * 颜色是把 8 个锚点色插值出来的连续渐变，看着是一整条彩虹。
      * 亮的长度按 8 档量化：每掉 12.5% 从右端缩一截。 */
-    {
+    if (g_pct < 0) {
+        for (int py = 0; py < FB_H; py++) icon_row[py] = BG;   /* 还没测，先不画 */
+    } else {
         int lit    = (g_pct * SEG_N + 99) / 100;      /* 向上取整 */
         int lit_px = lit * FB_H / SEG_N;              /* 换算成像素长度 */
 
@@ -602,6 +630,7 @@ static void led_blink(int n)
 int main(void)
 {
     clock_init();
+    systick_init();
 
     /* 板载 LED（PC13，低电平亮）当心跳：明显闪就说明程序在跑，
      * 卡住不闪就是别的问题。 */
@@ -622,8 +651,7 @@ int main(void)
      * 正式用的时候把 BAT_DEMO 改成 0。 */
     static const uint8_t demo_steps[] = { 100, 85, 70, 55, 40, 25, 10, 0 };
 #else
-    bat_init();
-    bat_update();                       /* 先量一次，别让屏上先显示满格 */
+    bat_init();                         /* 只做初始化，第一次测量推迟到 5 秒后 */
 #endif
 
     /* 底色开机刷一次，之后每帧整屏覆盖，不靠它清屏 */
@@ -631,7 +659,9 @@ int main(void)
     led_blink(1);
     delay_ms(200);
 
-    __attribute__((unused)) uint32_t last_bat = 0;
+    /* 上电瞬间有浪涌，电压会被拉低，这时候采到的数偏低。
+     * 所以第一次测量推迟 5 秒，等电压稳住再读。 */
+    __attribute__((unused)) uint32_t next_bat = 5000;
 
     for (;;) {
         for (uint16_t off = 0; off < STRIP_W; off += 2) {
@@ -642,9 +672,9 @@ int main(void)
 #if BAT_DEMO
             set_pct(demo_steps[(g_ms / 2500) % 8]);   /* 每 2.5 秒换一档 */
 #else
-            if (g_ms - last_bat >= BAT_PERIOD_MS) {   /* 每 60 秒量一次 */
-                last_bat = g_ms;
-                bat_update();
+            if (g_ms >= next_bat) {
+                next_bat = g_ms + BAT_PERIOD_MS;     /* 之后每 60 秒一次 */
+                bat_update();                        /* 升了降了都直接反映 */
             }
 #endif
         }

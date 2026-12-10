@@ -112,8 +112,11 @@ static void clock_init(void)
     RCC_CFGR |= (1u << 10);             /* APB1 = /2（上限 36MHz） */
 }
 
+static volatile uint32_t g_ms;          /* 粗计时，供电池采样间隔用 */
+
 static void delay_ms(uint32_t ms)
 {
+    g_ms += ms;
     while (ms--) delay_loop(7000);      /* 64MHz 下大约 1ms */
 }
 
@@ -379,6 +382,72 @@ static const uint16_t char_color[NCH] = {
     0x0000    /* 吧 黑 */
 };
 
+/* ---------------------------------------------------------------- 电池检测 */
+
+/* 接线：电池正极 --10k--+--10k-- GND，中点接 PA0（ADC1_IN0），
+ *       中点再挂 0.1uF 到 GND。中点电压是电池的一半，量程 1.85~2.1V，不会超 3.3V。
+ *
+ * 满电按 4.1V 算。带负载时电池端电压本来就低于空载的 4.2V，
+ * 所以测到 4.1V 及以上一律当 100%，不会出现 105% 这种数。 */
+#define BAT_FULL_MV   4100
+#define BAT_EMPTY_MV  3300
+#define BAT_PERIOD_MS 60000u
+
+#define ADC1_SR    (*(volatile uint32_t *)0x40012400)
+#define ADC1_CR2   (*(volatile uint32_t *)0x40012408)
+#define ADC1_SMPR2 (*(volatile uint32_t *)0x40012410)
+#define ADC1_SQR1  (*(volatile uint32_t *)0x4001242C)
+#define ADC1_SQR3  (*(volatile uint32_t *)0x40012434)
+#define ADC1_DR    (*(volatile uint32_t *)0x4001244C)
+
+static int      g_pct      = 100;       /* 电池百分比 */
+static uint16_t bar_color  = 0x0400;    /* 电量条颜色 */
+
+static void bat_init(void)
+{
+    RCC_APB2ENR |= (1u << 9);                     /* ADC1 时钟 */
+
+    /* APB2 是 64MHz，ADC 上限 14MHz，分频 /6 得 10.7MHz */
+    RCC_CFGR = (RCC_CFGR & ~(3u << 14)) | (2u << 14);
+
+    GPIOA_CRL &= ~0xFu;                           /* PA0 = 模拟输入 */
+
+    ADC1_CR2 |= 1u;                               /* ADON */
+    delay_ms(2);
+
+    ADC1_CR2 |= (1u << 3);                        /* RSTCAL 复位校准 */
+    while (ADC1_CR2 & (1u << 3)) { }
+    ADC1_CR2 |= (1u << 2);                        /* CAL 开始校准 */
+    while (ADC1_CR2 & (1u << 2)) { }
+}
+
+static uint16_t bat_mv(void)
+{
+    /* 采样时间 239.5 周期。分压源阻抗 10k||10k = 5k，采短了读数会偏低 */
+    ADC1_SMPR2 = 7u;
+    ADC1_SQR1  = 0;                               /* 规则组只转 1 次 */
+    ADC1_SQR3  = 0;                               /* 第 1 个转换 = 通道 0 (PA0) */
+
+    ADC1_CR2 |= (1u << 22);                       /* SWSTART */
+    while (!(ADC1_SR & (1u << 1))) { }            /* 等 EOC */
+    uint32_t raw = ADC1_DR & 0xFFFu;
+
+    /* 12bit / 3.3V 参考；中点电压乘 2 还原成电池电压 */
+    return (uint16_t)((raw * 3300u * 2u) / 4095u);
+}
+
+static void bat_update(void)
+{
+    int mv  = bat_mv();
+    int pct = (mv - BAT_EMPTY_MV) * 100 / (BAT_FULL_MV - BAT_EMPTY_MV);
+
+    if (pct > 100) pct = 100;                     /* 4.1V 以上都算 100% */
+    if (pct < 0)   pct = 0;
+
+    g_pct = pct;
+    bar_color = (pct >= 50) ? 0x0400 : (pct >= 20 ? 0xC300 : 0xC000);
+}
+
 /* ---------------------------------------------------------------- 绘制 */
 
 /* 1bpp 帧缓存：80x160 只要 1600 字节，够在 20KB RAM 里放下。
@@ -413,6 +482,12 @@ static void compose(uint16_t off)
             }
         }
     }
+
+    /* 电量条画在逻辑上边那条 8px 白边里（物理列 0..7，字模碰不到这里），
+     * 长度按百分比。它不参与滚动，所以在拼完字以后单独补。 */
+    int len = (g_pct * FB_H) / 100;
+    for (int sx = 0; sx < len; sx++)
+        fb[FB_H - 1 - sx][0] = 0xFF;
 }
 
 static void blast(void)
@@ -425,7 +500,8 @@ static void blast(void)
         for (int i = 0; i < FB_W / 8; i++) {
             uint8_t b = fb[py][i];
             for (int k = 7; k >= 0; k--) {
-                uint16_t c = (b & (1u << k)) ? row_color[py] : BG;
+                /* i == 0 的那 8 个像素只有电量条会写，用条的颜色 */
+                uint16_t c = (b & (1u << k)) ? (i == 0 ? bar_color : row_color[py]) : BG;
                 spi_tx(c >> 8);
                 spi_tx(c & 0xFF);
             }
@@ -468,15 +544,26 @@ int main(void)
 
     lcd_init();
 
+    bat_init();
+    bat_update();                       /* 先量一次，别让屏上先显示满格 */
+
     /* 底色开机刷一次，之后每帧整屏覆盖，不靠它清屏 */
     fill_ram(BG);
     led_blink(1);
     delay_ms(200);
 
+    uint32_t last_bat = 0;
+
     for (;;) {
         for (uint16_t off = 0; off < STRIP_W; off += 2) {
             compose(off);
             blast();
+            delay_ms(6);
+
+            if (g_ms - last_bat >= BAT_PERIOD_MS) {   /* 每 60 秒量一次 */
+                last_bat = g_ms;
+                bat_update();
+            }
         }
     }
 }
